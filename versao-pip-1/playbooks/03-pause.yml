@@ -1,0 +1,10 @@
+---
+- name: Manter EE em execucao para inspecao
+  hosts: targets
+  gather_facts: false
+
+  tasks:
+
+    - name: Aguardar 120 segundos
+      ansible.builtin.pause:
+        seconds: 3600

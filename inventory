@@ -1,0 +1,6 @@
+[targets]
+target
+pga
+
+[targets:vars]
+ansible_user=ansible

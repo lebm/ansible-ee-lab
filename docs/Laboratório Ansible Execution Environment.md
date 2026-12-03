@@ -1,0 +1,1288 @@
+# Prompt e resposta: laboratório Ansible Execution Environment
+
+## Prompt
+
+Monte um passo a passo para a criação de um laboratório para aprendizado de Execution Environment (EE) Ansible. Considere que já existem duas VMs Oracle Linux 9.9. Uma será a control, responsável por disparar os jobs Ansible usando EE, e outra a target, que sofrerá os efeitos dos jobs disparados pela control. Todo o laboratório será por linha de comando e não deve usar soluções de alto nível como AWX, AAP ou OLAM. O objetivo é entender o mecanismo Ansible usado por essas ferramentas. Não use docker, use podman para o laboratório.
+
+Inclua:
+1) Instalação do EE
+2) Exemplos de execução de jobs usando imagens disponíveis
+3) Exemplos de criação de imagens EE customizadas
+4) Explicação sobre a diferença entre containers tradicionais e EE
+5) Explicação das diferenças entre podman e docker, principalmente no conexto do EE
+6) Sugestões que julgar necessário ou úteis para o entendimento
+
+---
+
+## Resposta
+
+# Laboratório Ansible Execution Environment com Oracle Linux 9.9 e Podman
+
+O laboratório abaixo foi pensado exatamente para expor as camadas que ficam escondidas quando usamos AAP/AWX/OLAM: **imagem EE → Podman → ansible-navigator/ansible-runner → ansible-core → SSH → target**. A ideia é começar executando uma imagem pronta, depois inspecioná-la e finalmente construir uma EE própria com `ansible-builder`.
+
+Um Execution Environment é, tecnicamente, uma **imagem de container preparada para funcionar como control node Ansible**, reunindo Python, `ansible-core`, `ansible-runner`, Collections, módulos Python e dependências de sistema.
+
+---
+
+# 1. Arquitetura do laboratório
+
+Teremos:
+
+```text
+                     Oracle Linux 9.9
+                        control
+                           |
+              +------------+-------------+
+              |                          |
+       ansible-navigator          ansible-builder
+              |                          |
+              |                     cria imagens
+              v                          |
+           Podman <----------------------+
+              |
+              v
+       +--------------+
+       | container EE |
+       |              |
+       | Python       |
+       | ansible-core |
+       | collections  |
+       | libs Python  |
+       | libs sistema |
+       +------+-------+
+              |
+              | SSH
+              v
+                     Oracle Linux 9.9
+                         target
+```
+
+Um ponto conceitual importante:
+
+> **O Podman está somente na `control`. O Ansible e suas Collections estão dentro da EE. Nada disso precisa existir na `target`.**
+
+Na `target`, para nossos testes, precisamos essencialmente de:
+
+- SSH;
+- Python;
+- usuário que o Ansible possa utilizar;
+- `sudo`, quando necessário.
+
+Essa separação é justamente um dos principais objetivos da EE: tornar o **control node reproduzível**.
+
+---
+
+# 2. Preparação das VMs
+
+Vou assumir:
+
+```text
+control.lab
+target.lab
+```
+
+e que existe um usuário:
+
+```text
+ansible
+```
+
+nas duas máquinas.
+
+Pode substituir livremente pelos nomes reais.
+
+## Na target
+
+Instale os componentes básicos:
+
+```bash
+sudo dnf install -y python3 sudo openssh-server
+sudo systemctl enable --now sshd
+```
+
+Crie o usuário, caso ainda não exista:
+
+```bash
+sudo useradd -m ansible
+sudo passwd ansible
+```
+
+Para simplificar o laboratório:
+
+```bash
+echo 'ansible ALL=(ALL) NOPASSWD: ALL' | \
+    sudo tee /etc/sudoers.d/ansible
+```
+
+Valide:
+
+```bash
+sudo visudo -cf /etc/sudoers.d/ansible
+```
+
+---
+
+# 3. Configuração de SSH
+
+Na `control`, usando o usuário com o qual executaremos o laboratório:
+
+```bash
+ssh-keygen -t ed25519
+```
+
+Depois:
+
+```bash
+ssh-copy-id ansible@target.lab
+```
+
+Teste:
+
+```bash
+ssh ansible@target.lab
+```
+
+O SSH deve funcionar **sem senha**.
+
+Esse requisito continuará igual quando usarmos EE. O detalhe interessante será observar posteriormente como `ansible-navigator` disponibiliza as credenciais SSH do host para o ambiente de execução.
+
+---
+
+# 4. Estrutura do laboratório
+
+Na `control`:
+
+```bash
+mkdir -p ~/ansible-ee-lab/{playbooks,ee}
+cd ~/ansible-ee-lab
+```
+
+Teremos:
+
+```text
+ansible-ee-lab/
+├── ansible.cfg
+├── inventory
+├── playbooks/
+└── ee/
+```
+
+Crie o inventory:
+
+```bash
+vim inventory
+```
+
+```ini
+[targets]
+target.lab
+
+[targets:vars]
+ansible_user=ansible
+```
+
+E o `ansible.cfg`:
+
+```bash
+vim ansible.cfg
+```
+
+```ini
+[defaults]
+inventory = ./inventory
+host_key_checking = False
+```
+
+Para laboratório, `host_key_checking=False` simplifica bastante. Eu não usaria isso como padrão em produção.
+
+---
+
+# 5. Instalação das ferramentas na control
+
+Aqui vale uma distinção importante:
+
+**não estamos "instalando uma EE" diretamente.**
+
+Instalamos:
+
+- Podman;
+- `ansible-navigator`;
+- `ansible-builder`.
+
+Depois **baixamos ou construímos imagens EE**.
+
+Primeiro:
+
+```bash
+sudo dnf install -y podman python3-pip
+```
+
+Para o laboratório eu manteria as ferramentas Python isoladas do Python do sistema. Para manter o procedimento universal:
+
+```bash
+python3 -m venv ~/.venvs/ansible-ee
+source ~/.venvs/ansible-ee/bin/activate
+pip install --upgrade pip
+pip install ansible-dev-tools ansible-builder
+```
+
+Verifique:
+
+```bash
+podman --version
+ansible-navigator --version
+ansible-builder --version
+ansible-playbook --version
+```
+
+E:
+
+```bash
+podman info
+```
+
+**Não use `sudo podman` nos próximos passos.** Quero propositalmente manter o laboratório em Podman **rootless**.
+
+---
+
+# 6. Primeiro experimento: Podman antes do Ansible
+
+Antes de colocar Ansible na história, execute um container normal:
+
+```bash
+podman run --rm oraclelinux:9 cat /etc/os-release
+```
+
+Depois:
+
+```bash
+podman images
+```
+
+Experimente:
+
+```bash
+podman run --rm oraclelinux:9 which ansible-playbook
+```
+
+Naturalmente, essa imagem Oracle Linux comum provavelmente **não possui Ansible**.
+
+Esse teste é importante porque estabelece a primeira conclusão:
+
+> **EE não é um tipo diferente de container. Ela é uma imagem OCI de container preparada especificamente para execução Ansible.**
+
+Do ponto de vista do Podman, EE continua sendo uma imagem/container.
+
+---
+
+# 7. Primeira EE pronta
+
+Podemos deixar o próprio `ansible-navigator` trabalhar com sua imagem de demonstração.
+
+Experimente:
+
+```bash
+ansible-navigator images
+```
+
+Depois:
+
+```bash
+podman images
+```
+
+Um exercício particularmente interessante:
+
+```bash
+ansible-navigator exec -- ansible --version
+```
+
+e:
+
+```bash
+ansible-navigator exec -- ansible-galaxy collection list
+```
+
+Você começa a enxergar **o que existe dentro daquela EE**.
+
+---
+
+# 8. Primeiro playbook
+
+Crie:
+
+```bash
+vim playbooks/01-ping.yml
+```
+
+```yaml
+---
+- name: Primeiro teste usando EE
+  hosts: targets
+  gather_facts: false
+
+  tasks:
+    - name: Testar conectividade
+      ansible.builtin.ping:
+```
+
+Execute:
+
+```bash
+ansible-navigator run playbooks/01-ping.yml \
+    -i inventory \
+    -m stdout
+```
+
+O `-m stdout` evita a interface TUI e deixa a saída semelhante ao tradicional `ansible-playbook`.
+
+Resultado esperado:
+
+```text
+target.lab : ok=1 changed=0 unreachable=0 failed=0
+```
+
+---
+
+# 9. Compare execução tradicional × EE
+
+Esse provavelmente é **um dos testes mais importantes do laboratório**.
+
+Execute diretamente:
+
+```bash
+ansible-playbook -i inventory playbooks/01-ping.yml
+```
+
+Depois:
+
+```bash
+ansible-navigator run playbooks/01-ping.yml \
+    -i inventory \
+    -m stdout
+```
+
+Externamente, os resultados são praticamente iguais.
+
+Mas são arquiteturas diferentes.
+
+### Tradicional
+
+```text
+shell
+  |
+  ansible-playbook instalado na control
+  |
+  SSH
+  |
+ target
+```
+
+### EE
+
+```text
+shell
+  |
+ansible-navigator
+  |
+Podman
+  |
+container EE
+  |
+ansible-runner
+  |
+ansible-core
+  |
+SSH
+  |
+target
+```
+
+Essa diferença é a essência do conceito.
+
+---
+
+# 10. Um playbook que altera a target
+
+Crie:
+
+```bash
+vim playbooks/02-configure.yml
+```
+
+```yaml
+---
+- name: Configurar target
+  hosts: targets
+  become: true
+
+  tasks:
+    - name: Criar arquivo de laboratório
+      ansible.builtin.copy:
+        dest: /etc/ee-lab
+        content: |
+          Arquivo criado por Ansible executando dentro de uma EE.
+        owner: root
+        group: root
+        mode: '0644'
+
+    - name: Instalar jq
+      ansible.builtin.dnf:
+        name: jq
+        state: present
+```
+
+Execute:
+
+```bash
+ansible-navigator run playbooks/02-configure.yml \
+    -i inventory \
+    -m stdout
+```
+
+Na target:
+
+```bash
+cat /etc/ee-lab
+rpm -q jq
+```
+
+---
+
+# 11. Descobrindo qual EE está sendo usada
+
+Execute:
+
+```bash
+ansible-navigator images
+```
+
+E compare com:
+
+```bash
+podman images
+```
+
+Depois:
+
+```bash
+podman ps -a
+```
+
+Um ótimo experimento é abrir outro terminal e, enquanto um playbook estiver executando:
+
+```bash
+podman ps
+```
+
+A intenção é perceber que o Navigator está efetivamente iniciando um container para executar o job.
+
+---
+
+# 12. Executar uma EE explicitamente
+
+A maneira mais interessante para aprendizado é não deixar a imagem implícita.
+
+```bash
+ansible-navigator run playbooks/01-ping.yml \
+    -i inventory \
+    --eei <imagem-ee> \
+    -m stdout
+```
+
+`--eei` significa **Execution Environment Image**.
+
+Identifique as imagens com:
+
+```bash
+ansible-navigator images
+podman images
+```
+
+---
+
+# 13. Entrando dentro da EE
+
+Identifique sua EE:
+
+```bash
+podman images
+```
+
+E rode:
+
+```bash
+podman run --rm -it <imagem-ee> /bin/bash
+```
+
+Dentro:
+
+```bash
+python3 --version
+ansible --version
+ansible-playbook --version
+ansible-galaxy collection list
+pip list
+rpm -qa | sort | less
+```
+
+Aqui fica bastante concreto que a EE não tem nada de mágico. Você está olhando para Linux userspace, Python, `ansible-core`, `ansible-runner`, Collections, bibliotecas Python, RPMs e demais dependências.
+
+---
+
+# 14. Construindo nossa primeira EE
+
+Entre no diretório:
+
+```bash
+cd ~/ansible-ee-lab/ee
+```
+
+Crie:
+
+```bash
+vim execution-environment.yml
+```
+
+```yaml
+---
+version: 3
+
+dependencies:
+  ansible_core:
+    package_pip: ansible-core
+  ansible_runner:
+    package_pip: ansible-runner
+```
+
+Agora mande o Builder **gerar o contexto sem construir a imagem**:
+
+```bash
+ansible-builder create -v 3
+```
+
+Veja:
+
+```bash
+find context -type f
+```
+
+E, principalmente:
+
+```bash
+less context/Containerfile
+```
+
+Esse passo é didaticamente valiosíssimo:
+
+> `execution-environment.yml` → `ansible-builder` → `Containerfile`.
+
+Ou seja, o Builder está automatizando a criação de uma imagem de container especializada.
+
+---
+
+# 15. Construindo a imagem com Podman
+
+```bash
+ansible-builder build \
+    -t ee-lab:v1 \
+    --container-runtime podman \
+    -v 3
+```
+
+Veja:
+
+```bash
+podman images
+```
+
+Inspecione:
+
+```bash
+podman inspect ee-lab:v1 | less
+podman history ee-lab:v1
+```
+
+---
+
+# 16. Executando com nossa própria EE
+
+Volte:
+
+```bash
+cd ~/ansible-ee-lab
+```
+
+Execute:
+
+```bash
+ansible-navigator run playbooks/01-ping.yml \
+    -i inventory \
+    --eei ee-lab:v1 \
+    -m stdout
+```
+
+Agora temos todo o caminho:
+
+```text
+execution-environment.yml
+        |
+        v
+ ansible-builder
+        |
+        v
+   Containerfile
+        |
+        v
+      Podman
+        |
+        v
+     ee-lab:v1
+        |
+        v
+ansible-navigator
+        |
+        v
+   ansible-runner
+        |
+        v
+    ansible-core
+        |
+       SSH
+        |
+        v
+      target
+```
+
+---
+
+# 17. Adicionando Collections
+
+Crie:
+
+```bash
+vim collections.yml
+```
+
+```yaml
+---
+collections:
+  - name: ansible.posix
+  - name: community.general
+```
+
+Altere `execution-environment.yml`:
+
+```yaml
+---
+version: 3
+
+dependencies:
+  ansible_core:
+    package_pip: ansible-core
+  ansible_runner:
+    package_pip: ansible-runner
+  galaxy: collections.yml
+```
+
+Build:
+
+```bash
+ansible-builder build \
+    -t ee-lab:v2 \
+    --container-runtime podman \
+    -v 3
+```
+
+Confira as Collections:
+
+```bash
+podman run --rm ee-lab:v2 ansible-galaxy collection list
+```
+
+Compare com a versão anterior:
+
+```bash
+podman run --rm ee-lab:v1 ansible-galaxy collection list
+```
+
+Agora você já tem duas versões reproduzíveis do ambiente Ansible.
+
+---
+
+# 18. Dependências Python
+
+Crie:
+
+```bash
+vim requirements.txt
+```
+
+```text
+jmespath
+netaddr
+```
+
+Modifique:
+
+```yaml
+---
+version: 3
+
+dependencies:
+  ansible_core:
+    package_pip: ansible-core
+  ansible_runner:
+    package_pip: ansible-runner
+  galaxy: collections.yml
+  python: requirements.txt
+```
+
+Construa:
+
+```bash
+ansible-builder build \
+    -t ee-lab:v3 \
+    --container-runtime podman \
+    -v 3
+```
+
+Valide:
+
+```bash
+podman run --rm ee-lab:v3 \
+    python3 -c 'import jmespath; print(jmespath.__version__)'
+```
+
+Uma Collection pode estar instalada sem que todas as bibliotecas Python requeridas por seus módulos existam no control node. A EE permite empacotar essas dependências junto com a automação.
+
+---
+
+# 19. Dependências de sistema
+
+Crie:
+
+```bash
+vim bindep.txt
+```
+
+```text
+openssh-clients
+git
+```
+
+E:
+
+```yaml
+---
+version: 3
+
+dependencies:
+  ansible_core:
+    package_pip: ansible-core
+  ansible_runner:
+    package_pip: ansible-runner
+  galaxy: collections.yml
+  python: requirements.txt
+  system: bindep.txt
+```
+
+Build:
+
+```bash
+ansible-builder build \
+    -t ee-lab:v4 \
+    --container-runtime podman \
+    -v 3
+```
+
+Teste:
+
+```bash
+podman run --rm ee-lab:v4 git --version
+```
+
+Agora o modelo fica completo:
+
+```text
+EE
+├── sistema operacional/base image
+├── RPMs
+├── Python
+├── módulos Python
+├── ansible-core
+├── ansible-runner
+└── Collections
+```
+
+---
+
+# 20. Imagem de container tradicional × EE
+
+Uma maneira útil de pensar nisso é:
+
+> **Toda EE é uma imagem de container, mas nem toda imagem de container é uma EE.**
+
+Por exemplo:
+
+```bash
+podman pull oraclelinux:9
+```
+
+é uma imagem OCI perfeitamente válida, mas não necessariamente possui `ansible-core`, `ansible-runner`, Collections e dependências necessárias ao nosso job.
+
+Uma EE é uma imagem construída com o propósito específico de **ser o ambiente de execução do Ansible**.
+
+---
+
+# 21. EE não é simplesmente "Ansible dentro de Docker/Podman"
+
+Seria perfeitamente possível criar manualmente um `Containerfile`:
+
+```Dockerfile
+FROM oraclelinux:9
+
+RUN dnf install ...
+RUN pip install ansible-core
+```
+
+Isso poderia funcionar. O modelo EE acrescenta uma estrutura padronizada para declarar e resolver:
+
+```text
+ansible-core
+ansible-runner
+Collections
+Python dependencies
+system dependencies
+base image
+custom build steps
+```
+
+Ferramentas como `ansible-builder`, `ansible-navigator` e `ansible-runner` entendem essa convenção.
+
+---
+
+# 22. Podman × Docker no contexto de EE
+
+No conceito de EE, ambos cumprem essencialmente o papel de **container engine**.
+
+O próprio `ansible-builder` suporta Podman e Docker e permite selecionar explicitamente o runtime.
+
+### Docker
+
+Historicamente:
+
+```text
+docker CLI
+    |
+ docker daemon
+    |
+ containers
+```
+
+Existe um daemon central: `dockerd`.
+
+### Podman
+
+```text
+podman CLI
+    |
+ containers
+```
+
+Podman não depende de um daemon central persistente no mesmo modelo e possui forte suporte a containers **rootless**.
+
+No nosso laboratório:
+
+```bash
+podman ps
+```
+
+não depende de:
+
+```bash
+systemctl status docker
+```
+
+porque não existe `dockerd` envolvido.
+
+---
+
+# 23. Por que preferir Podman neste laboratório
+
+1. excelente integração com RHEL/Oracle Linux;
+2. execução rootless;
+3. ausência da dependência de `dockerd`;
+4. suporte a imagens OCI;
+5. integração direta com `ansible-builder`;
+6. proximidade conceitual com ambientes Red Hat modernos.
+
+Por isso usamos:
+
+```bash
+ansible-builder build \
+    --container-runtime podman
+```
+
+---
+
+# 24. Experimento fundamental: provar que o Ansible vem da EE
+
+Veja no host:
+
+```bash
+which ansible-playbook
+ansible-playbook --version
+```
+
+E dentro da EE:
+
+```bash
+podman run --rm ee-lab:v4 ansible-playbook --version
+```
+
+Pode até usar versões diferentes de `ansible-core` nas EEs e executar o mesmo playbook em cada uma:
+
+```bash
+ansible-navigator run playbooks/01-ping.yml \
+    -i inventory \
+    --eei ee-lab:v1 \
+    -m stdout
+```
+
+```bash
+ansible-navigator run playbooks/01-ping.yml \
+    -i inventory \
+    --eei ee-lab:v2 \
+    -m stdout
+```
+
+A versão do ambiente de automação passa a pertencer à imagem, não à máquina control node.
+
+---
+
+# 25. Experimento de falha proposital
+
+Construa `ee-lab:v1` **sem** `community.general` e crie um playbook que use um módulo dessa Collection. Execute com `ee-lab:v1` e observe a falha.
+
+Depois adicione:
+
+```yaml
+collections:
+  - name: community.general
+```
+
+Faça novo build:
+
+```bash
+ansible-builder build -t ee-lab:v2
+```
+
+Execute novamente com `--eei ee-lab:v2`.
+
+Você acabou de reproduzir a situação:
+
+```text
+"Na minha máquina funciona."
+
+              ↓
+
+"Agora funciona em qualquer lugar que execute esta EE."
+```
+
+---
+
+# 26. Experimento com dependência Python
+
+Faça algo semelhante com `jmespath`: crie uma EE com uma Collection, mas sem a biblioteca Python necessária. Observe a falha, adicione `jmespath` ao `requirements.txt`, reconstrua e execute novamente.
+
+Isso reforça a distinção:
+
+```text
+Collection Ansible
+        ≠
+dependência Python
+        ≠
+dependência RPM
+```
+
+A EE empacota os três níveis.
+
+---
+
+# 27. Investigue os mounts
+
+Execute o Navigator com alta verbosidade:
+
+```bash
+ansible-navigator run playbooks/01-ping.yml \
+    -i inventory \
+    --eei ee-lab:v4 \
+    -m stdout \
+    -vvvv
+```
+
+Observe também:
+
+```bash
+podman ps
+podman inspect <container>
+```
+
+Procure por:
+
+```text
+Mounts
+Env
+Entrypoint
+Cmd
+NetworkSettings
+```
+
+Isso explica como um playbook que está no host acaba executando dentro do container.
+
+---
+
+# 28. O papel do ansible-runner
+
+O `ansible-runner` fornece uma camada programática em torno da execução do Ansible.
+
+Simplificando:
+
+```text
+AAP / AWX / ferramentas de automação
+         |
+         v
+   ansible-runner
+         |
+         v
+     ansible-core
+```
+
+No laboratório:
+
+```text
+ansible-navigator
+       |
+       v
+ansible-runner
+       |
+       v
+ansible-core
+```
+
+---
+
+# 29. O que AAP/AWX/OLAM acrescentariam
+
+Essas ferramentas acrescentam principalmente camadas de:
+
+```text
+UI
+RBAC
+credentials
+inventory management
+projects/Git
+scheduling
+API
+audit
+orchestration
+execution nodes
+container registry
+```
+
+Mas a execução continua seguindo aproximadamente:
+
+```text
+       Controller
+           |
+           | seleciona EE
+           v
+       EE container
+           |
+      ansible-runner
+           |
+       ansible-core
+           |
+           | SSH/API/etc.
+           v
+       managed nodes
+```
+
+---
+
+# 30. Versão da EE é diferente da versão do playbook
+
+Você poderia ter:
+
+```text
+Git
+|
++-- baseline-linux/
+|     playbook.yml
+|
++-- nginx/
+      playbook.yml
+```
+
+e imagens:
+
+```text
+registry/ee-linux:1.0
+registry/ee-linux:1.1
+registry/ee-oracle:2.0
+```
+
+Então um job poderia usar:
+
+```text
+playbook: baseline-linux/playbook.yml
+EE: registry/ee-linux:1.1
+```
+
+O playbook e seu **runtime** são coisas independentes.
+
+---
+
+# 31. Evolução natural: registry
+
+Depois de dominar o laboratório local, uma segunda etapa pode usar um registry:
+
+```text
+ansible-builder
+      |
+      v
+    Podman
+      |
+ podman push
+      |
+      v
+Registry
+      |
+ podman pull
+      |
+      v
+Execution node
+```
+
+Não considero necessário para a primeira rodada do laboratório.
+
+---
+
+# 32. Ordem sugerida para o aprendizado
+
+## Fase 1 — entender Podman
+
+```bash
+podman pull
+podman run
+podman ps
+podman images
+podman inspect
+podman history
+```
+
+## Fase 2 — usar EE pronta
+
+```bash
+ansible-navigator images
+ansible-navigator exec
+ansible-navigator run
+```
+
+## Fase 3 — investigar a EE
+
+Descubra Python, `ansible-core`, `ansible-runner`, Collections e RPMs.
+
+## Fase 4 — criar EE
+
+Aprenda:
+
+```text
+execution-environment.yml
+collections.yml
+requirements.txt
+bindep.txt
+```
+
+e:
+
+```bash
+ansible-builder create
+ansible-builder build
+```
+
+## Fase 5 — gerar falhas propositalmente
+
+Remova uma Collection, um pacote Python e um RPM. Observe cada tipo de falha e depois corrija a definição da EE.
+
+## Fase 6 — múltiplas versões
+
+Crie `ee-lab:v1`, `ee-lab:v2`, `ee-lab:v3` e `ee-lab:v4`. Compare com `podman images` e `podman history` e execute o mesmo playbook em todas.
+
+## Fase 7 — registry
+
+Reproduza o ciclo Builder → Podman → Registry → control/execution node.
+
+---
+
+# 33. O principal modelo mental
+
+```text
+                       DEFINIÇÃO
+
+              execution-environment.yml
+                    /      |       \
+                   /       |        \
+          collections   Python     RPMs
+                \          |         /
+                 \         |        /
+                  ansible-builder
+                         |
+                         v
+                    Containerfile
+                         |
+                       Podman
+                         |
+                         v
+                    EE IMAGE:v1
+
+
+                       EXECUÇÃO
+
+                     Playbook
+                         |
+                         v
+                 ansible-navigator
+                         |
+                       Podman
+                         |
+                         v
+                   +-----------+
+                   |    EE     |
+                   |-----------|
+                   | Python    |
+                   | runner    |
+                   | core      |
+                   | collection|
+                   | libraries |
+                   +-----+-----+
+                         |
+                        SSH
+                         |
+                         v
+                      target
+```
+
+Quando isso estiver claro, AAP, AWX e OLAM deixam de parecer uma caixa-preta. Essas soluções podem ser entendidas como plataformas que selecionam, provisionam e orquestram runtimes Ansible baseados em imagens.
+
+## Fontes
+
+- [Documentação do ansible-navigator](https://docs.ansible.com/projects/navigator/): conceitos de EE, execução com Podman/Docker e modos interativo/stdout.
+- [Ansible Builder Guide](https://docs.redhat.com/en/documentation/red_hat_ansible_automation_platform/2.1/epub/ansible_builder_guide/assembly-definition-file-breakdown): finalidade do Builder, definição de dependências e construção de Execution Environments.
+- [How to create execution environments using ansible-builder](https://developers.redhat.com/articles/2023/05/08/how-create-execution-environments-using-ansible-builder): instalação e uso do `ansible-builder` com Podman ou Docker.
+- [Ansible Navigator documentation](https://ansible.github.io/vscode-ansible/python-tools/ansible-navigator/): composição e operação das EEs pelo `ansible-navigator`.
+- [Configure Podman Containers with Oracle Linux Automation Engine](https://docs.oracle.com/en/learn/olae-podman/): referência da Oracle sobre Podman e Ansible no ecossistema Oracle Linux.
+
+**Sugestão para a próxima etapa:** execute os experimentos exatamente nessa ordem, sem instalar AWX/AAP/OLAM. Em especial, não pule `ansible-builder create` com a inspeção do `context/Containerfile`, nem os testes de falha proposital. São os pontos que melhor transformam EE de um conceito abstrato em algo concreto.
+

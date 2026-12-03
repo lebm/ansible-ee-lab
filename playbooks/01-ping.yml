@@ -1,0 +1,8 @@
+---
+- name: Primeiro teste usando EE
+  hosts: targets
+  gather_facts: false
+
+  tasks:
+    - name: Testar conectividade
+      ansible.builtin.ping:

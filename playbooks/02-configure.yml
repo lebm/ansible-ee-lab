@@ -1,0 +1,19 @@
+---
+- name: Configurar target
+  hosts: targets
+  become: true
+
+  tasks:
+    - name: Criar arquivo de laboratório
+      ansible.builtin.copy:
+        dest: /etc/ee-lab
+        content: |
+          Arquivo criado por Ansible executando dentro de uma EE.
+        owner: root
+        group: root
+        mode: '0644'
+
+    - name: Instalar jq
+      ansible.builtin.dnf:
+        name: jq
+        state: present
